@@ -1718,39 +1718,41 @@ impl LinkManager {
                             "link data packet decrypted and forwarded"
                         );
 
-                        // Link proofs are unencrypted (Packet.py:198-200).
-                        if let Some(ref signing_key) = self.identity_key {
-                            let pkt_hash =
-                                rns_wire::hash::packet_hash(raw, header.flags.header_type);
-                            if let Ok(proof_data) = active.link.prove_packet(&pkt_hash, signing_key)
-                            {
-                                let proof_header = rns_wire::header::PacketHeader {
-                                    flags: rns_wire::flags::PacketFlags {
-                                        header_type: rns_wire::flags::HeaderType::Header1,
-                                        context_flag: false,
-                                        transport_type: rns_wire::flags::TransportType::Broadcast,
-                                        destination_type: rns_wire::flags::DestinationType::Link,
-                                        packet_type: rns_wire::flags::PacketType::Proof,
-                                    },
-                                    hops: 0,
-                                    transport_id: None,
+                        // Reply with a delivery proof for the data packet (link
+                        // proofs are unencrypted — Packet.py:198-200). It MUST be
+                        // signed with the link's ephemeral key: the peer validates
+                        // it against the key advertised at handshake (see
+                        // `Link::validate_packet_proof`, which checks
+                        // `peer_ed25519_pub`), not the identity key — otherwise the
+                        // sender never confirms delivery (message stays unproven).
+                        let pkt_hash = rns_wire::hash::packet_hash(raw, header.flags.header_type);
+                        if let Ok(proof_data) = active.link.prove_packet_with_link_key(&pkt_hash) {
+                            let proof_header = rns_wire::header::PacketHeader {
+                                flags: rns_wire::flags::PacketFlags {
+                                    header_type: rns_wire::flags::HeaderType::Header1,
+                                    context_flag: false,
+                                    transport_type: rns_wire::flags::TransportType::Broadcast,
+                                    destination_type: rns_wire::flags::DestinationType::Link,
+                                    packet_type: rns_wire::flags::PacketType::Proof,
+                                },
+                                hops: 0,
+                                transport_id: None,
+                                destination_hash: link_id,
+                                context: rns_wire::context::PacketContext::LinkProof,
+                            };
+                            let mut proof_raw = proof_header.pack();
+                            proof_raw.extend_from_slice(&proof_data);
+                            let _ = self.transport_tx.try_send(TransportMessage::Outbound(
+                                OutboundRequest {
+                                    raw: Bytes::from(proof_raw),
                                     destination_hash: link_id,
-                                    context: rns_wire::context::PacketContext::LinkProof,
-                                };
-                                let mut proof_raw = proof_header.pack();
-                                proof_raw.extend_from_slice(&proof_data);
-                                let _ = self.transport_tx.try_send(TransportMessage::Outbound(
-                                    OutboundRequest {
-                                        raw: Bytes::from(proof_raw),
-                                        destination_hash: link_id,
-                                    },
-                                ));
-                                tracing::info!(
-                                    link_id = hex::encode(link_id),
-                                    proof_len = proof_data.len(),
-                                    "delivery proof sent for link data packet (unencrypted)"
-                                );
-                            }
+                                },
+                            ));
+                            tracing::info!(
+                                link_id = hex::encode(link_id),
+                                proof_len = proof_data.len(),
+                                "delivery proof sent for link data packet (link-key signed)"
+                            );
                         }
                     }
                 }
